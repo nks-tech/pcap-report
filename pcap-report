@@ -1,0 +1,742 @@
+#!/usr/bin/python3
+"""pcap-report - plain-text analysis of tcpdump / libpcap capture files.
+
+Standard library only. Contains its own pcap/pcapng reader and a decoder for
+Ethernet, Linux cooked (SLL/SLL2), VLAN, IPv4, IPv6, TCP, UDP, ICMP, ARP and
+DNS, plus TLS SNI and HTTP request-line extraction.
+"""
+
+import argparse
+import datetime
+import signal
+import socket
+import struct
+import sys
+from collections import Counter, defaultdict
+
+__version__ = "0.2.0"
+
+SCAN_THRESHOLD = 20          # distinct SYN-probed ports on one host = "scan"
+MAX_SEQ_TRACKED = 2000000    # cap memory used by the retransmission heuristic
+
+LINKTYPES = {0: "BSD loopback", 1: "Ethernet", 12: "Raw IP", 14: "Raw IP",
+             101: "Raw IP", 113: "Linux cooked v1", 228: "Raw IPv4",
+             229: "Raw IPv6", 276: "Linux cooked v2"}
+PROTO_NAMES = {1: "ICMP", 6: "TCP", 17: "UDP", 47: "GRE", 50: "ESP",
+               51: "AH", 58: "ICMPv6", 89: "OSPF", 132: "SCTP"}
+RCODES = {0: "NOERROR", 1: "FORMERR", 2: "SERVFAIL", 3: "NXDOMAIN",
+          4: "NOTIMP", 5: "REFUSED"}
+QTYPES = {1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR", 15: "MX",
+          16: "TXT", 28: "AAAA", 33: "SRV", 65: "HTTPS", 255: "ANY"}
+ICMP4 = {0: "echo-reply", 3: "dest-unreachable", 5: "redirect",
+         8: "echo-request", 11: "time-exceeded"}
+ICMP6 = {1: "dest-unreachable", 3: "time-exceeded", 128: "echo-request",
+         129: "echo-reply", 133: "router-solicit", 134: "router-advert",
+         135: "neighbor-solicit", 136: "neighbor-advert"}
+HTTP_METHODS = (b"GET ", b"POST ", b"PUT ", b"HEAD ", b"DELETE ",
+                b"OPTIONS ", b"PATCH ", b"CONNECT ")
+
+FIN, SYN, RST, PSH, ACK = 0x01, 0x02, 0x04, 0x08, 0x10
+
+
+class CaptureError(Exception):
+    pass
+
+
+# ======================================================================
+# Capture file readers (pcap and pcapng)
+# ======================================================================
+_PCAP_MAGICS = {
+    b"\xd4\xc3\xb2\xa1": ("<", 1e-6),
+    b"\xa1\xb2\xc3\xd4": (">", 1e-6),
+    b"\x4d\x3c\xb2\xa1": ("<", 1e-9),
+    b"\xa1\xb2\x3c\x4d": (">", 1e-9),
+}
+
+
+def read_capture(fh):
+    """Yield (timestamp, linktype, data, wire_length) for every packet."""
+    magic = fh.read(4)
+    if len(magic) < 4:
+        raise CaptureError("file is empty or too short")
+    if magic == b"\x0a\x0d\x0d\x0a":
+        return _read_pcapng(fh, magic)
+    return _read_pcap(fh, magic)
+
+
+def _read_pcap(fh, magic):
+    if magic not in _PCAP_MAGICS:
+        raise CaptureError("not a pcap/pcapng file (magic %s)" % magic.hex())
+    endian, unit = _PCAP_MAGICS[magic]
+    rest = fh.read(20)
+    if len(rest) < 20:
+        raise CaptureError("truncated pcap file header")
+    snaplen, network = struct.unpack(endian + "12xII", rest)
+    linktype = network & 0x0FFFFFFF
+    limit = max(snaplen, 262144) + 65536
+    rec = struct.Struct(endian + "IIII")
+    while True:
+        h = fh.read(16)
+        if not h:
+            return
+        if len(h) < 16:
+            raise CaptureError("truncated record header at end of file")
+        sec, frac, incl, orig = rec.unpack(h)
+        if incl > limit:
+            raise CaptureError("corrupt record (length %d)" % incl)
+        data = fh.read(incl)
+        if len(data) < incl:
+            raise CaptureError("truncated packet data at end of file")
+        yield sec + frac * unit, linktype, data, orig
+
+
+def _idb_resolution(endian, body):
+    pos, res = 8, 1e-6
+    while pos + 4 <= len(body):
+        code, ln = struct.unpack_from(endian + "HH", body, pos)
+        pos += 4
+        if code == 0:
+            break
+        if code == 9 and ln >= 1:
+            v = body[pos]
+            res = 2.0 ** -(v & 0x7F) if v & 0x80 else 10.0 ** -(v & 0x7F)
+        pos += (ln + 3) & ~3
+    return res
+
+
+def _read_pcapng(fh, first):
+    endian, ifaces = "<", []
+    t = first
+    while True:
+        if not t:
+            t = fh.read(4)
+            if not t:
+                return
+        if len(t) < 4:
+            raise CaptureError("truncated pcapng block")
+        if t == b"\x0a\x0d\x0d\x0a":                      # section header
+            rest = fh.read(8)
+            if len(rest) < 8:
+                raise CaptureError("truncated pcapng section header")
+            endian = "<" if rest[4:8] == b"\x4d\x3c\x2b\x1a" else ">"
+            blen = struct.unpack(endian + "I", rest[:4])[0]
+            if blen < 28 or blen > 0x1000000:
+                raise CaptureError("corrupt pcapng section header")
+            if len(fh.read(blen - 12)) < blen - 12:
+                raise CaptureError("truncated pcapng section header")
+            ifaces = []
+            t = b""
+            continue
+        lenb = fh.read(4)
+        if len(lenb) < 4:
+            raise CaptureError("truncated pcapng block")
+        blen = struct.unpack(endian + "I", lenb)[0]
+        if blen < 12 or blen > 0x10000000:
+            raise CaptureError("corrupt pcapng block")
+        body = fh.read(blen - 12)
+        trailer = fh.read(4)
+        if len(body) < blen - 12 or len(trailer) < 4:
+            raise CaptureError("truncated pcapng block")
+        btype = struct.unpack(endian + "I", t)[0]
+        t = b""
+        if btype == 1 and len(body) >= 8:                  # interface desc.
+            lt = struct.unpack_from(endian + "H", body, 0)[0]
+            ifaces.append((lt, _idb_resolution(endian, body)))
+        elif btype == 6 and len(body) >= 20:               # enhanced packet
+            iid, hi, lo, cap, orig = struct.unpack_from(endian + "IIIII", body, 0)
+            lt, res = ifaces[iid] if iid < len(ifaces) else (1, 1e-6)
+            yield ((hi << 32) | lo) * res, lt, body[20:20 + cap], orig
+
+
+# ======================================================================
+# Packet decoding
+# ======================================================================
+class Pkt:
+    __slots__ = ("ts", "size", "lt", "eth_src", "eth_dst", "l3", "ipv",
+                 "src", "dst", "ttl", "proto", "frag", "sport", "dport",
+                 "flags", "seq", "ack", "win", "plen", "icmp_type", "arp",
+                 "dns", "sni", "http", "malformed")
+
+    def __init__(self):
+        for name in self.__slots__:
+            setattr(self, name, None)
+
+
+def _mac(b):
+    return ":".join("%02x" % x for x in b)
+
+
+def decode(linktype, data, ts, wirelen):
+    p = Pkt()
+    p.ts, p.size, p.lt = ts, wirelen, linktype
+    try:
+        _decode(p, linktype, data)
+    except (IndexError, struct.error, ValueError):
+        p.malformed = True
+    return p
+
+
+def _decode(p, lt, d):
+    etype, off = None, 0
+    if lt == 1:
+        p.eth_dst, p.eth_src = _mac(d[0:6]), _mac(d[6:12])
+        etype, off = (d[12] << 8) | d[13], 14
+        while etype in (0x8100, 0x88A8, 0x9100):            # VLAN tags
+            etype = (d[off + 2] << 8) | d[off + 3]
+            off += 4
+    elif lt == 113:
+        etype, off = struct.unpack_from("!H", d, 14)[0], 16
+    elif lt == 276:
+        etype, off = struct.unpack_from("!H", d, 0)[0], 20
+    elif lt == 0:
+        fam = int.from_bytes(d[:4], "little")
+        if fam > 255:
+            fam = int.from_bytes(d[:4], "big")
+        etype = 0x0800 if fam == 2 else 0x86DD if fam in (10, 24, 28, 30) else None
+        off = 4
+    elif lt in (12, 14, 101):
+        etype, off = (0x0800 if d[0] >> 4 == 4 else 0x86DD), 0
+    elif lt == 228:
+        etype = 0x0800
+    elif lt == 229:
+        etype = 0x86DD
+    else:
+        return                                              # unsupported
+    p.l3 = etype
+    if etype == 0x0800:
+        _ipv4(p, d, off)
+    elif etype == 0x86DD:
+        _ipv6(p, d, off)
+    elif etype == 0x0806:
+        _arp(p, d, off)
+
+
+def _ipv4(p, d, off):
+    vihl = d[off]
+    ihl = (vihl & 0x0F) * 4
+    if vihl >> 4 != 4 or ihl < 20:
+        raise ValueError("bad IPv4 header")
+    tot, _ident, ff = struct.unpack_from("!HHH", d, off + 2)
+    p.ipv, p.ttl, p.proto = 4, d[off + 8], d[off + 9]
+    p.src = socket.inet_ntoa(d[off + 12:off + 16])
+    p.dst = socket.inet_ntoa(d[off + 16:off + 20])
+    frag_off = ff & 0x1FFF
+    p.frag = bool(ff & 0x2000 or frag_off)
+    if frag_off:
+        return                                   # later fragment: no L4 header
+    if tot >= ihl:                               # tot==0 happens with offloads
+        end, l4len = min(off + tot, len(d)), tot - ihl
+    else:
+        end, l4len = len(d), len(d) - off - ihl
+    _l4(p, d, off + ihl, end, p.proto, l4len)
+
+
+def _ipv6(p, d, off):
+    if d[off] >> 4 != 6:
+        raise ValueError("bad IPv6 header")
+    plen = struct.unpack_from("!H", d, off + 4)[0]
+    nh, p.ttl, p.ipv = d[off + 6], d[off + 7], 6
+    p.src = socket.inet_ntop(socket.AF_INET6, bytes(d[off + 8:off + 24]))
+    p.dst = socket.inet_ntop(socket.AF_INET6, bytes(d[off + 24:off + 40]))
+    pos, remaining = off + 40, plen
+    while nh in (0, 43, 60, 51, 44):
+        if nh == 44:                                         # fragment
+            fo = struct.unpack_from("!H", d, pos + 2)[0]
+            p.frag = True
+            nh, pos, remaining = d[pos], pos + 8, remaining - 8
+            if fo >> 3:
+                p.proto = nh
+                return
+            continue
+        ln = (d[pos + 1] + 2) * 4 if nh == 51 else (d[pos + 1] + 1) * 8
+        nh, pos, remaining = d[pos], pos + ln, remaining - ln
+    p.proto = nh
+    if plen:
+        end, l4len = min(off + 40 + plen, len(d)), remaining
+    else:
+        end, l4len = len(d), len(d) - pos
+    _l4(p, d, pos, end, nh, l4len)
+
+
+def _l4(p, d, off, end, proto, l4len):
+    if proto == 6:
+        sport, dport, seq, ack, df, win = struct.unpack_from("!HHIIHH", d, off)
+        hl = (df >> 12) * 4
+        if hl < 20:
+            raise ValueError("bad TCP header")
+        p.sport, p.dport, p.seq, p.ack, p.win = sport, dport, seq, ack, win
+        p.flags = df & 0xFF
+        p.plen = max(l4len - hl, 0)
+        payload = d[off + hl:end]
+        if payload:
+            p.sni = _sni(payload)
+            p.http = _http(payload)
+    elif proto == 17:
+        sport, dport = struct.unpack_from("!HH", d, off)
+        p.sport, p.dport = sport, dport
+        p.plen = max(l4len - 8, 0)
+        if 53 in (sport, dport):
+            _dns(p, d[off + 8:end])
+    elif proto in (1, 58):
+        p.icmp_type = d[off]
+
+
+def _arp(p, d, off):
+    _ht, _pt, hlen, plen, op = struct.unpack_from("!HHBBH", d, off)
+    if hlen == 6 and plen == 4:
+        p.arp = (op, _mac(d[off + 8:off + 14]),
+                 socket.inet_ntoa(d[off + 14:off + 18]),
+                 _mac(d[off + 18:off + 24]),
+                 socket.inet_ntoa(d[off + 24:off + 28]))
+    else:
+        p.arp = (op, None, None, None, None)
+
+
+def _dns_name(d, pos):
+    labels, end, jumped, hops = [], pos, False, 0
+    while True:
+        n = d[pos]
+        if n == 0:
+            if not jumped:
+                end = pos + 1
+            break
+        if n & 0xC0 == 0xC0:
+            if not jumped:
+                end = pos + 2
+            jumped = True
+            pos = ((n & 0x3F) << 8) | d[pos + 1]
+            hops += 1
+            if hops > 10:
+                raise ValueError("DNS compression loop")
+            continue
+        labels.append(d[pos + 1:pos + 1 + n].decode("ascii", "replace"))
+        pos += 1 + n
+    return ".".join(labels) or ".", end
+
+
+def _dns(p, d):
+    if len(d) < 12:
+        return
+    _ident, flags, qd, an, _ns, _ar = struct.unpack_from("!6H", d, 0)
+    name = qtype = None
+    if qd:
+        name, pos = _dns_name(d, 12)
+        qtype = struct.unpack_from("!H", d, pos)[0]
+    p.dns = (flags >> 15, flags & 0xF, name, qtype, an)
+
+
+def _sni(d):
+    """Server name from a TLS ClientHello that starts in this segment."""
+    try:
+        if len(d) < 6 or d[0] != 0x16 or d[1] != 3 or d[5] != 1:
+            return None
+        pos = 9 + 2 + 32
+        pos += 1 + d[pos]
+        pos += 2 + struct.unpack_from("!H", d, pos)[0]
+        pos += 1 + d[pos]
+        ext_end = pos + 2 + struct.unpack_from("!H", d, pos)[0]
+        pos += 2
+        while pos + 4 <= ext_end:
+            etype, elen = struct.unpack_from("!HH", d, pos)
+            pos += 4
+            if etype == 0:
+                nlen = struct.unpack_from("!H", d, pos + 3)[0]
+                return d[pos + 5:pos + 5 + nlen].decode("ascii", "replace")
+            pos += elen
+    except (IndexError, struct.error):
+        pass
+    return None
+
+
+def _http(d):
+    """(method, host, path) from a cleartext HTTP request in this segment."""
+    if not d.startswith(HTTP_METHODS):
+        return None
+    lines = d[:2048].split(b"\r\n\r\n", 1)[0].split(b"\r\n")
+    parts = lines[0].decode("latin-1").split(" ")
+    host = ""
+    for h in lines[1:]:
+        if h[:5].lower() == b"host:":
+            host = h[5:].strip().decode("latin-1")
+            break
+    return parts[0], host, parts[1] if len(parts) > 1 else ""
+
+
+# ======================================================================
+# Analysis and reporting
+# ======================================================================
+def human(n):
+    if n < 1024:
+        return "%d B" % n
+    for unit in ("KB", "MB", "GB"):
+        n /= 1024.0
+        if n < 1024 or unit == "GB":
+            return "%.1f %s" % (n, unit)
+
+
+def fmt_time(ts):
+    return datetime.datetime.fromtimestamp(
+        ts, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def ep(addr, port):
+    return "[%s]:%s" % (addr, port) if ":" in addr else "%s:%s" % (addr, port)
+
+
+def flag_str(f):
+    s = "".join(c for bit, c in ((FIN, "F"), (SYN, "S"), (RST, "R"),
+                                 (PSH, "P"), (0x20, "U")) if f & bit)
+    return s + ("." if f & ACK else "") or "none"
+
+
+def label(p):
+    if p.dns:
+        return "DNS"
+    if p.proto is not None:
+        return PROTO_NAMES.get(p.proto, "IP-other")
+    if p.arp:
+        return "ARP"
+    return "Other"
+
+
+def summary(p):
+    if p.arp:
+        op, sha, spa, _tha, tpa = p.arp
+        if op == 1:
+            return "ARP who-has %s tell %s" % (tpa, spa)
+        if op == 2:
+            return "ARP %s is-at %s" % (spa, sha)
+        return "ARP op %s" % op
+    if p.src is None:
+        return "%s (%d bytes)" % ("malformed frame" if p.malformed
+                                  else "non-IP frame", p.size)
+    extra = ""
+    if p.sni:
+        extra += "  SNI=%s" % p.sni
+    if p.http:
+        extra += "  HTTP %s %s%s" % (p.http[0], p.http[1], p.http[2][:60])
+    if p.dns:
+        qr, rcode, name, qtype, an = p.dns
+        what = QTYPES.get(qtype, qtype)
+        if qr == 0:
+            return "DNS query %s %s" % (what, name)
+        return "DNS response %s %s %s answers=%d" % (
+            RCODES.get(rcode, rcode), what, name, an)
+    if p.flags is not None:
+        return "TCP %s -> %s [%s] seq=%s ack=%s win=%s len=%s%s" % (
+            ep(p.src, p.sport), ep(p.dst, p.dport), flag_str(p.flags),
+            p.seq, p.ack, p.win, p.plen, extra)
+    if p.sport is not None:
+        return "UDP %s -> %s len=%s" % (ep(p.src, p.sport),
+                                        ep(p.dst, p.dport), p.plen)
+    if p.icmp_type is not None:
+        names = ICMP6 if p.proto == 58 else ICMP4
+        return "%s %s -> %s %s" % (PROTO_NAMES[p.proto], p.src, p.dst,
+                                   names.get(p.icmp_type, "type-%d" % p.icmp_type))
+    return "%s %s -> %s%s" % (PROTO_NAMES.get(p.proto, "proto-%s" % p.proto),
+                              p.src, p.dst, " (fragment)" if p.frag else "")
+
+
+class Analyzer:
+    def __init__(self, args):
+        self.args = args
+        self.total = self.bytes = self.malformed = self.fragments = 0
+        self.first = self.last = None
+        self.linktypes = Counter()
+        self.ipver = Counter()
+        self.protos = Counter()
+        self.sent_bytes = Counter()
+        self.convs = defaultdict(lambda: [0, 0])
+        self.svc_ports = Counter()
+        self.syns, self.synacks = set(), set()
+        self.syn_targets = defaultdict(set)
+        self.resets, self.zero_win, self.retrans = Counter(), Counter(), Counter()
+        self.seen_seq = set()
+        self.dns_q, self.dns_fail, self.dns_types = Counter(), Counter(), Counter()
+        self.sni, self.http = Counter(), Counter()
+        self.arp_ops = Counter()
+        self.arp_map = defaultdict(set)
+        self.icmp = Counter()
+        self.lines = []
+
+    def wanted(self, p):
+        a = self.args
+        if a.host:
+            hosts = {p.src, p.dst}
+            if p.arp:
+                hosts |= {p.arp[2], p.arp[4]}
+            if a.host not in hosts:
+                return False
+        if a.port and a.port not in (p.sport, p.dport):
+            return False
+        if a.proto:
+            ok = {"tcp": p.proto == 6, "udp": p.proto == 17,
+                  "icmp": p.proto in (1, 58), "arp": p.arp is not None,
+                  "dns": p.dns is not None}[a.proto]
+            if not ok:
+                return False
+        return True
+
+    def process(self, p, index):
+        if not self.wanted(p):
+            return
+        self.total += 1
+        self.bytes += p.size
+        self.first = p.ts if self.first is None else min(self.first, p.ts)
+        self.last = p.ts if self.last is None else max(self.last, p.ts)
+        self.linktypes[p.lt] += 1
+        self.protos[label(p)] += 1
+        if p.malformed:
+            self.malformed += 1
+        if p.frag:
+            self.fragments += 1
+        if p.ipv:
+            self.ipver["IPv%d" % p.ipv] += 1
+        if p.src:
+            self.sent_bytes[p.src] += p.size
+            c = self.convs[tuple(sorted((p.src, p.dst)))]
+            c[0] += 1
+            c[1] += p.size
+        if p.sport is not None:
+            self.svc_ports[("tcp" if p.proto == 6 else "udp",
+                            min(p.sport, p.dport))] += 1
+
+        if p.flags is not None:                                     # TCP
+            flow = (p.src, p.sport, p.dst, p.dport)
+            f = p.flags
+            if f & (SYN | ACK) == SYN:
+                self.syns.add(flow)
+                self.syn_targets[(p.src, p.dst)].add(p.dport)
+            elif f & (SYN | ACK) == (SYN | ACK):
+                self.synacks.add((p.dst, p.dport, p.src, p.sport))
+            if f & RST:
+                self.resets[flow] += 1
+            if p.win == 0 and not f & (SYN | RST | FIN):
+                self.zero_win[flow] += 1
+            if p.plen:
+                key = (flow, p.seq, p.plen)
+                if key in self.seen_seq:
+                    self.retrans[flow] += 1
+                elif len(self.seen_seq) < MAX_SEQ_TRACKED:
+                    self.seen_seq.add(key)
+        if p.sni:
+            self.sni[p.sni] += 1
+        if p.http:
+            self.http[(p.http[0], (p.http[1] + p.http[2])[:70])] += 1
+        if p.dns:
+            qr, rcode, name, qtype, _an = p.dns
+            name = name or "?"
+            if qr == 0:
+                self.dns_q[name] += 1
+                self.dns_types[QTYPES.get(qtype, str(qtype))] += 1
+            elif rcode != 0:
+                self.dns_fail[(name, RCODES.get(rcode, str(rcode)))] += 1
+        if p.arp:
+            op, sha, spa = p.arp[0], p.arp[1], p.arp[2]
+            self.arp_ops[{1: "request", 2: "reply"}.get(op, str(op))] += 1
+            if sha and spa != "0.0.0.0":
+                self.arp_map[spa].add(sha)
+        if p.icmp_type is not None:
+            names = ICMP6 if p.proto == 58 else ICMP4
+            self.icmp[names.get(p.icmp_type, "type-%d" % p.icmp_type)] += 1
+
+        a = self.args
+        if a.verbose and (a.limit == 0 or len(self.lines) < a.limit):
+            self.lines.append("%7d  %10.6f  %s" % (index, p.ts - self.first,
+                                                   summary(p)))
+
+    def report(self, path, truncated):
+        a, L = self.args, []
+        add = L.append
+
+        def head(title):
+            add("")
+            add(title)
+            add("-" * len(title))
+
+        add("pcap-report %s" % __version__)
+        add("File: %s" % path)
+        filt = ["%s=%s" % (k, v) for k, v in
+                (("host", a.host), ("port", a.port), ("proto", a.proto)) if v]
+        if filt:
+            add("Filter: " + ", ".join(filt))
+        if truncated:
+            add("WARNING: capture not read completely: %s" % truncated)
+
+        head("CAPTURE SUMMARY")
+        if not self.total:
+            add("No packets matched.")
+            return "\n".join(L) + "\n"
+        dur = self.last - self.first
+        add("Packets    : %d" % self.total)
+        add("Bytes      : %s (on the wire)" % human(self.bytes))
+        add("Start      : %s" % fmt_time(self.first))
+        add("End        : %s" % fmt_time(self.last))
+        add("Duration   : %.3f s" % dur)
+        if dur > 0:
+            add("Avg rate   : %.1f pkt/s, %s/s" % (self.total / dur,
+                                                  human(self.bytes / dur)))
+        add("Link type  : %s" % ", ".join(
+            LINKTYPES.get(k, "unsupported (%d)" % k) for k in self.linktypes))
+        if self.ipver:
+            add("IP versions: %s" % ", ".join(
+                "%s %d" % kv for kv in self.ipver.most_common()))
+        if self.malformed:
+            add("Malformed or truncated frames: %d" % self.malformed)
+        if self.fragments:
+            add("IP fragments: %d" % self.fragments)
+
+        head("PROTOCOL BREAKDOWN (DNS is counted separately from UDP)")
+        for proto, n in self.protos.most_common():
+            add("%-10s %8d  %5.1f%%" % (proto, n, 100.0 * n / self.total))
+
+        head("TOP TALKERS (bytes sent)")
+        for addr, n in self.sent_bytes.most_common(a.top):
+            add("%-40s %10s" % (addr, human(n)))
+
+        head("TOP CONVERSATIONS")
+        top = sorted(self.convs.items(), key=lambda kv: -kv[1][1])[:a.top]
+        for (x, y), (pk, by) in top:
+            add("%-22s <-> %-22s %7d pkts %10s" % (x, y, pk, human(by)))
+
+        head("TOP SERVICE PORTS (lower port of each TCP/UDP packet)")
+        for (proto, port), n in self.svc_ports.most_common(a.top):
+            add("%-4s %-6d %8d pkts" % (proto, port, n))
+
+        unanswered = sorted(f for f in self.syns if f not in self.synacks)
+        head("TCP")
+        add("Connection attempts (SYN)   : %d" % len(self.syns))
+        add("Answered (SYN-ACK seen)     : %d" % (len(self.syns) - len(unanswered)))
+        add("Unanswered SYNs             : %d" % len(unanswered))
+        add("Resets (RST)                : %d" % sum(self.resets.values()))
+        add("Retransmissions (heuristic) : %d" % sum(self.retrans.values()))
+        add("Zero-window packets         : %d" % sum(self.zero_win.values()))
+        if unanswered:
+            add("Most-ignored targets:")
+            targets = Counter((f[2], f[3]) for f in unanswered)
+            for (h, port), n in targets.most_common(5):
+                add("  %-34s %d unanswered SYNs" % (ep(h, port), n))
+        if self.retrans:
+            add("Most retransmitting flows:")
+            for f, n in self.retrans.most_common(5):
+                add("  %s -> %s  %d" % (ep(f[0], f[1]), ep(f[2], f[3]), n))
+
+        if self.dns_q or self.dns_fail:
+            head("DNS")
+            add("Queries: %d   Failed responses: %d   Query types: %s" % (
+                sum(self.dns_q.values()), sum(self.dns_fail.values()),
+                ", ".join("%s %d" % kv for kv in self.dns_types.most_common())))
+            for name, n in self.dns_q.most_common(a.top):
+                add("  %-50s %d" % (name, n))
+            for (name, rc), n in self.dns_fail.most_common(a.top):
+                add("  FAIL %-9s %-40s %d" % (rc, name, n))
+
+        if self.sni:
+            head("TLS SERVER NAMES (SNI from ClientHello)")
+            for name, n in self.sni.most_common(a.top):
+                add("  %-50s %d" % (name, n))
+
+        if self.http:
+            head("HTTP REQUESTS (cleartext, request line only)")
+            for (method, target), n in self.http.most_common(a.top):
+                add("  %-7s %-60s %d" % (method, target, n))
+
+        if self.icmp:
+            head("ICMP")
+            for t, n in self.icmp.most_common():
+                add("%-20s %d" % (t, n))
+
+        if self.arp_ops:
+            head("ARP")
+            for op, n in self.arp_ops.most_common():
+                add("%-10s %d" % (op, n))
+
+        head("NOTABLE OBSERVATIONS")
+        found = []
+        for (x, y), ports in sorted(self.syn_targets.items(),
+                                    key=lambda kv: -len(kv[1])):
+            if len(ports) >= SCAN_THRESHOLD:
+                found.append("Possible port scan: %s probed %d ports on %s"
+                             % (x, len(ports), y))
+        if unanswered:
+            found.append("%d TCP connection attempts never got a SYN-ACK "
+                         "(filtered, host down, or dropped)" % len(unanswered))
+        if self.resets:
+            found.append("%d TCP resets (refused or aborted connections)"
+                         % sum(self.resets.values()))
+        if self.retrans:
+            found.append("%d probable TCP retransmissions (loss or congestion)"
+                         % sum(self.retrans.values()))
+        if self.zero_win:
+            found.append("%d zero-window packets (receiver overwhelmed)"
+                         % sum(self.zero_win.values()))
+        if self.dns_fail:
+            found.append("%d failed DNS responses" % sum(self.dns_fail.values()))
+        for ipaddr, macs in self.arp_map.items():
+            if len(macs) > 1:
+                found.append("ARP: %s claimed by %d MAC addresses (%s) - "
+                             "possible spoofing or duplicate IP"
+                             % (ipaddr, len(macs), ", ".join(sorted(macs))))
+        if self.malformed:
+            found.append("%d malformed/truncated frames (snaplen too small, "
+                         "or damaged capture)" % self.malformed)
+        for f in found or ["Nothing unusual detected by the built-in heuristics."]:
+            add("* " + f)
+
+        if self.lines:
+            head("PACKET DETAIL (index, seconds since first packet, summary)")
+            L.extend(self.lines)
+            if a.limit and self.total > a.limit:
+                add("... output limited to %d packets (use --limit 0 for all)"
+                    % a.limit)
+        return "\n".join(L) + "\n"
+
+
+def main(argv=None):
+    try:
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    except (AttributeError, ValueError):
+        pass
+    p = argparse.ArgumentParser(
+        prog="pcap-report",
+        description="Plain-text analysis of a tcpdump/libpcap capture file.")
+    p.add_argument("pcap", help="capture file (.pcap or .pcapng)")
+    p.add_argument("-o", "--output", help="write the report to FILE")
+    p.add_argument("--host", help="only packets to or from this IP address")
+    p.add_argument("--port", type=int, help="only packets using this TCP/UDP port")
+    p.add_argument("--proto", type=str.lower,
+                   choices=["tcp", "udp", "icmp", "arp", "dns"],
+                   help="only this protocol")
+    p.add_argument("--top", type=int, default=10, help="rows per ranking (10)")
+    p.add_argument("-v", "--verbose", action="store_true",
+                   help="append a one-line summary per packet")
+    p.add_argument("--limit", type=int, default=1000,
+                   help="max packet lines with -v; 0 = unlimited (1000)")
+    p.add_argument("-V", "--version", action="version",
+                   version="pcap-report " + __version__)
+    args = p.parse_args(argv)
+
+    an, truncated = Analyzer(args), None
+    try:
+        with open(args.pcap, "rb", buffering=1 << 20) as fh:
+            for i, (ts, lt, data, wire) in enumerate(read_capture(fh), 1):
+                an.process(decode(lt, data, ts, wire), i)
+    except FileNotFoundError:
+        sys.exit("pcap-report: no such file: %s" % args.pcap)
+    except PermissionError:
+        sys.exit("pcap-report: permission denied: %s" % args.pcap)
+    except CaptureError as exc:
+        if not an.total:
+            sys.exit("pcap-report: %s: %s" % (args.pcap, exc))
+        truncated = str(exc)
+
+    text = an.report(args.pcap, truncated)
+    if args.output:
+        with open(args.output, "w") as out:
+            out.write(text)
+    else:
+        sys.stdout.write(text)
+
+
+if __name__ == "__main__":
+    main()

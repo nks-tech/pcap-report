@@ -1,0 +1,54 @@
+.TH PCAP-REPORT 1 "November 2026" "pcap-report 0.2.0" "User Commands"
+.SH NAME
+pcap-report \- plain-text analysis of tcpdump capture files
+.SH SYNOPSIS
+.B pcap-report
+[\fIOPTIONS\fR] \fIFILE\fR
+.SH DESCRIPTION
+Reads a libpcap or pcapng file (as written by tcpdump or Wireshark) and prints
+a plain-text report: capture summary, protocol breakdown, top talkers and
+conversations, TCP health (handshakes, resets, retransmissions, zero windows),
+DNS activity, TLS server names (SNI), cleartext HTTP request lines, ICMP, ARP,
+and a list of notable observations.
+.PP
+Supported link types: Ethernet (with VLAN tags), Linux cooked capture v1 and v2
+(what tcpdump writes for \fB\-i any\fR), BSD loopback and raw IP. Supported
+protocols: IPv4, IPv6, TCP, UDP, ICMP, ICMPv6, ARP and DNS. Only the Python
+standard library is used.
+.SH OPTIONS
+.TP
+.BR \-o ", " \-\-output " " \fIFILE\fR
+Write the report to FILE instead of standard output.
+.TP
+.BI \-\-host " IP"
+Only analyze packets to or from IP.
+.TP
+.BI \-\-port " N"
+Only analyze TCP/UDP packets using port N.
+.TP
+.BI \-\-proto " NAME"
+Only analyze tcp, udp, icmp, arp or dns.
+.TP
+.BI \-\-top " N"
+Rows shown per ranking (default 10).
+.TP
+.BR \-v ", " \-\-verbose
+Append a one-line summary for each packet.
+.TP
+.BI \-\-limit " N"
+Maximum packet lines with \-v; 0 means unlimited (default 1000).
+.TP
+.BR \-V ", " \-\-version
+Print the version and exit.
+.SH EXAMPLES
+.nf
+tcpdump -i any -w capture.pcap
+pcap-report capture.pcap
+pcap-report --host 10.0.0.5 --proto tcp -v capture.pcap
+.fi
+.SH NOTES
+Retransmission and port-scan detection are heuristics, not proof. TLS server
+names and HTTP requests are only reported when the ClientHello or request line
+is contained in a single captured packet; TCP streams are not reassembled.
+.SH SEE ALSO
+tcpdump(8), tshark(1)
